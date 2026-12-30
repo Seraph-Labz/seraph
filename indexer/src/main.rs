@@ -20,6 +20,10 @@ const DEFAULT_RECONCILE_INTERVAL_SECS: u64 = 30;
 /// period, and a sub-second sweep would hammer the RPC provider regardless.
 const MIN_RECONCILE_INTERVAL_SECS: u64 = 1;
 
+/// Blocks per eth_getLogs call. Alchemy's free tier rejects anything larger, so
+/// the default works on every plan; paid plans should raise it.
+const DEFAULT_CHUNK_SIZE: u64 = 10;
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -52,6 +56,9 @@ async fn main() -> anyhow::Result<()> {
 
     let reconcile_interval =
         parse_reconcile_interval(std::env::var("EVM_RECONCILE_INTERVAL_SECS").ok().as_deref());
+
+    let chunk_size = parse_chunk_size(std::env::var("EVM_CHUNK_SIZE").ok().as_deref());
+    info!(chunk_size, "eth_getLogs block range per call");
 
     let key = &config.alchemy_api_key;
     let chains = [
@@ -108,6 +115,7 @@ async fn main() -> anyhow::Result<()> {
                 watched_addresses,
                 start_block,
                 reconcile_interval,
+                chunk_size,
             };
             let pool = pool.clone();
 
@@ -140,6 +148,14 @@ fn parse_reconcile_interval(raw: Option<&str>) -> Duration {
         .max(MIN_RECONCILE_INTERVAL_SECS);
 
     Duration::from_secs(secs)
+}
+
+/// Parse EVM_CHUNK_SIZE, falling back to the default when unset or unparseable.
+/// Zero is clamped to one block: a zero-width chunk would never advance.
+fn parse_chunk_size(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_CHUNK_SIZE)
+        .max(1)
 }
 
 #[cfg(test)]
