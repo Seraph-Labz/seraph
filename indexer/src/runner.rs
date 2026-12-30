@@ -15,9 +15,6 @@ use seraph_shared::{ChainId, db, db::CrossChainEventRow};
 use crate::adapters::AdapterDispatch;
 use crate::log;
 
-/// Alchemy's eth_getLogs limit: 2 000 blocks or 10 000 events per call.
-const CHUNK_SIZE: u64 = 2_000;
-
 /// Consecutive failed sweeps tolerated before the runner gives up and lets the
 /// supervisor rebuild the connection from scratch.
 const MAX_RECONCILE_FAILURES: u32 = 5;
@@ -34,6 +31,9 @@ pub struct ChainRunner<P> {
     pub start_block: Option<u64>,
     /// How often the reconcile sweep re-scans from the cursor to the tip.
     pub reconcile_interval: Duration,
+    /// Blocks requested per eth_getLogs call. Must be non-zero and within the
+    /// RPC provider's limit, or every sweep fails.
+    pub chunk_size: u64,
     pub pool: PgPool,
 }
 
@@ -151,7 +151,7 @@ impl<P: Provider + Clone> ChainRunner<P> {
 
         let mut cursor = from;
         while cursor <= tip {
-            let end = (cursor + CHUNK_SIZE - 1).min(tip);
+            let end = (cursor + self.chunk_size - 1).min(tip);
             self.fetch_chunk(cursor, end).await?;
 
             // Persist per chunk rather than per sweep: a crash mid-sweep then

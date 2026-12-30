@@ -21,6 +21,8 @@ pub struct ChainConfig {
     /// Cold-start block, used only when no cursor has been persisted yet.
     pub start_block: Option<u64>,
     pub reconcile_interval: Duration,
+    /// Blocks requested per eth_getLogs call.
+    pub chunk_size: u64,
 }
 
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -50,6 +52,7 @@ pub async fn supervise(chain: ChainConfig, pool: PgPool) {
                     watched_addresses: chain.watched_addresses.clone(),
                     start_block: chain.start_block,
                     reconcile_interval: chain.reconcile_interval,
+                    chunk_size: chain.chunk_size,
                     pool: pool.clone(),
                 };
 
