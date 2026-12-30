@@ -4,22 +4,38 @@ use alloy::primitives::{Address, B256, U256};
 
 use seraph_shared::{ChainId, types::chain};
 
+/// Every EVM chain we index, with its EIP-155 chain ID.
+const EVM_CHAINS: [(u64, &str); 9] = [
+    (1, chain::ETHEREUM),
+    (42161, chain::ARBITRUM),
+    (10, chain::OPTIMISM),
+    (8453, chain::BASE),
+    (137, chain::POLYGON),
+    (56, chain::BSC),
+    (43114, chain::AVALANCHE),
+    (999, chain::HYPEREVM),
+    (4663, chain::ROBINHOOD),
+];
+
 /// Raw EVM chain ID → internal ChainId, or `None` for chains we do not index.
 ///
 /// The value is chosen by whoever sent the transaction and can be any uint256,
 /// so it must be converted fallibly: `U256::to` panics on overflow, which would
 /// take the whole chain's indexing task down.
 pub fn chain_from_evm_id(chain_id: U256) -> Option<ChainId> {
-    match u64::try_from(chain_id).ok()? {
-        1 => Some(chain::ethereum()),
-        42161 => Some(chain::arbitrum()),
-        10 => Some(chain::optimism()),
-        8453 => Some(chain::base()),
-        137 => Some(chain::polygon()),
-        56 => Some(chain::bsc()),
-        43114 => Some(chain::avalanche()),
-        _ => None,
-    }
+    let id = u64::try_from(chain_id).ok()?;
+    EVM_CHAINS
+        .iter()
+        .find(|(evm_id, _)| *evm_id == id)
+        .map(|(_, name)| ChainId::new(*name))
+}
+
+/// Internal ChainId → raw EVM chain ID. `None` for non-EVM chains.
+pub fn evm_id_from_chain(chain_id: &ChainId) -> Option<U256> {
+    EVM_CHAINS
+        .iter()
+        .find(|(_, name)| *name == chain_id.0)
+        .map(|(evm_id, _)| U256::from(*evm_id))
 }
 
 /// Render a cross-VM `bytes32` account.

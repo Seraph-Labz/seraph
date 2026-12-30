@@ -141,6 +141,8 @@ fn eid_to_chain(eid: u32) -> Option<ChainId> {
         30109 => Some(chain::polygon()),
         30102 => Some(chain::bsc()),
         30106 => Some(chain::avalanche()),
+        30367 => Some(chain::hyperevm()),
+        30416 => Some(chain::robinhood()),
         _ => None,
     }
 }

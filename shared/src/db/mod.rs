@@ -2,10 +2,15 @@ pub mod models;
 
 pub use models::{CrossChainEventRow, ProtocolAdapterRow, StitchedTransactionRow};
 
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
-use crate::error::{Result, SeraphError};
+use crate::{
+    chain,
+    error::{Result, SeraphError},
+};
 
 // ── Pool ──────────────────────────────────────────────────────────────────────
 
@@ -110,6 +115,300 @@ pub async fn get_events_by_sender(
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
+    .await
+    .map_err(SeraphError::Database)
+}
+
+/// Every event sharing any of the given correlation ids, oldest first.
+///
+/// Capped at `limit`: an Axelar correlation id is a payload hash, so a popular
+/// payload can match any number of unrelated transactions.
+pub async fn get_events_by_correlation_ids(
+    pool: &PgPool,
+    correlation_ids: &[String],
+    limit: i64,
+) -> Result<Vec<CrossChainEventRow>> {
+    sqlx::query_as::<_, CrossChainEventRow>(
+        "SELECT * FROM cross_chain_events
+         WHERE correlation_id = ANY($1)
+         ORDER BY block_time ASC, id ASC
+         LIMIT $2",
+    )
+    .bind(correlation_ids)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(SeraphError::Database)
+}
+
+/// One event per transfer a wallet sent or received, newest first: the source
+/// event, or the arrival when no source event is stored (the transfer came from
+/// a chain we do not index, or left before we began).
+///
+/// `before` is the `(block_time, id)` of the last row already seen. Keyset
+/// rather than OFFSET, so new events arriving between two pages neither repeat
+/// nor hide a row.
+pub async fn get_wallet_events(
+    pool: &PgPool,
+    address: &str,
+    before: Option<(DateTime<Utc>, Uuid)>,
+    limit: i64,
+) -> Result<Vec<CrossChainEventRow>> {
+    let (before_time, before_id) = before.unzip();
+
+    // Separate branches instead of an OR so that each one walks its own index.
+    // The second skips self-transfers, which the first already returned.
+    sqlx::query_as::<_, CrossChainEventRow>(
+        "SELECT * FROM (
+            (SELECT * FROM cross_chain_events
+             WHERE sender_address = $1
+               AND direction = 'source'
+               AND ($2::timestamptz IS NULL OR (block_time, id) < ($2, $3::uuid))
+             ORDER BY block_time DESC, id DESC
+             LIMIT $4)
+            UNION ALL
+            (SELECT * FROM cross_chain_events
+             WHERE receiver_address = $1
+               AND sender_address <> $1
+               AND direction = 'source'
+               AND ($2::timestamptz IS NULL OR (block_time, id) < ($2, $3::uuid))
+             ORDER BY block_time DESC, id DESC
+             LIMIT $4)
+            UNION ALL
+            (SELECT * FROM cross_chain_events d
+             WHERE receiver_address = $1
+               AND direction = 'dest'
+               AND NOT EXISTS (
+                   SELECT 1 FROM cross_chain_events s
+                   WHERE s.correlation_id = d.correlation_id AND s.direction = 'source')
+               AND ($2::timestamptz IS NULL OR (block_time, id) < ($2, $3::uuid))
+             ORDER BY block_time DESC, id DESC
+             LIMIT $4)
+         ) e
+         ORDER BY block_time DESC, id DESC
+         LIMIT $4",
+    )
+    .bind(address)
+    .bind(before_time)
+    .bind(before_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(SeraphError::Database)
+}
+
+/// Correlation ids whose arrival the indexer can recognise, by prefix.
+pub const TRACKED_PREFIXES: [&str; 2] = ["across:0x", "cctp:0x"];
+
+/// Chains whose arrivals the indexer sees, for those protocols.
+pub const TRACKED_CHAINS: [&str; 9] = [
+    chain::ETHEREUM,
+    chain::ARBITRUM,
+    chain::OPTIMISM,
+    chain::BASE,
+    chain::POLYGON,
+    chain::BSC,
+    chain::AVALANCHE,
+    chain::HYPEREVM,
+    chain::ROBINHOOD,
+];
+
+/// The newest events that name an amount and a route, one per side of a transfer.
+pub async fn get_latest_events(pool: &PgPool, limit: i64) -> Result<Vec<CrossChainEventRow>> {
+    sqlx::query_as::<_, CrossChainEventRow>(
+        "SELECT * FROM cross_chain_events
+         WHERE amount IS NOT NULL AND dest_chain IS NOT NULL
+         ORDER BY block_time DESC, id DESC
+         LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(SeraphError::Database)
+}
+
+/// The newest transfers since `since` that should arrive on a chain we index and
+/// have not.
+pub async fn get_undelivered_events(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<CrossChainEventRow>> {
+    sqlx::query_as::<_, CrossChainEventRow>(
+        "SELECT * FROM cross_chain_events s
+         WHERE direction = 'source'
+           AND block_time >= $1
+           AND EXISTS (SELECT 1 FROM UNNEST($2::text[]) p WHERE starts_with(correlation_id, p))
+           AND dest_chain = ANY($3)
+           AND status = 'pending'
+           AND NOT EXISTS (
+               SELECT 1 FROM cross_chain_events d
+               WHERE d.correlation_id = s.correlation_id AND d.direction = 'dest')
+         ORDER BY block_time DESC, id DESC
+         LIMIT $4",
+    )
+    .bind(since)
+    .bind(TRACKED_PREFIXES.as_slice())
+    .bind(TRACKED_CHAINS.as_slice())
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(SeraphError::Database)
+}
+
+/// Across deposits bound for `chain` whose deadline has passed with no fill
+/// indexed. The two minutes let a last-second fill, and a slow node, catch up.
+pub async fn get_overdue_deposits(
+    pool: &PgPool,
+    chain: &str,
+    limit: i64,
+) -> Result<Vec<CrossChainEventRow>> {
+    sqlx::query_as::<_, CrossChainEventRow>(
+        "SELECT * FROM cross_chain_events s
+         WHERE protocol_id = 'across' AND direction = 'source' AND status = 'pending'
+           AND dest_chain = $1
+           AND metadata ? 'relay_hash'
+           AND TO_TIMESTAMP((metadata->>'fill_deadline')::bigint) < NOW() - INTERVAL '2 minutes'
+           AND NOT EXISTS (
+               SELECT 1 FROM cross_chain_events d
+               WHERE d.correlation_id = s.correlation_id AND d.direction = 'dest')
+         ORDER BY block_time
+         LIMIT $2",
+    )
+    .bind(chain)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(SeraphError::Database)
+}
+
+/// Crossings between two chains, counted by the transfers that left.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct Corridor {
+    pub source_chain: String,
+    pub dest_chain: String,
+    pub crossings: i64,
+}
+
+pub async fn get_corridors(pool: &PgPool, since: DateTime<Utc>) -> Result<Vec<Corridor>> {
+    sqlx::query_as::<_, Corridor>(
+        "SELECT source_chain, dest_chain, COUNT(DISTINCT correlation_id) AS crossings
+         FROM cross_chain_events
+         WHERE direction = 'source' AND block_time >= $1
+           AND dest_chain IS NOT NULL AND dest_chain <> source_chain
+         GROUP BY source_chain, dest_chain
+         ORDER BY crossings DESC, source_chain, dest_chain",
+    )
+    .bind(since)
+    .fetch_all(pool)
+    .await
+    .map_err(SeraphError::Database)
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct ProtocolActivity {
+    pub protocol: String,
+    pub crossings: i64,
+    pub last_seen: Option<DateTime<Utc>>,
+    /// Half of the arrivals took no longer than this. Null unless both sides of
+    /// some transfer were indexed.
+    pub median_seconds: Option<f64>,
+}
+
+/// Pairs each arrival since `$1` with the one deposit that can have caused it.
+/// Ids shared by several deposits or arrivals prove no pairing and are left out.
+const PAIRED: &str = "
+    WITH pairs AS (
+        SELECT MIN(protocol_id) AS protocol,
+               MIN(source_chain) FILTER (WHERE direction = 'source') AS from_chain,
+               MIN(source_chain) FILTER (WHERE direction = 'dest')   AS to_chain,
+               GREATEST(0, EXTRACT(EPOCH FROM
+                   MIN(block_time) FILTER (WHERE direction = 'dest')
+                 - MIN(block_time) FILTER (WHERE direction = 'source')))::float8 AS seconds
+        FROM cross_chain_events
+        WHERE correlation_id IN (
+            SELECT correlation_id FROM cross_chain_events
+            WHERE direction = 'dest' AND block_time >= $1)
+        GROUP BY correlation_id
+        HAVING COUNT(*) FILTER (WHERE direction = 'source') = 1
+           AND COUNT(*) FILTER (WHERE direction = 'dest') = 1
+    )";
+
+/// Activity of every enabled protocol, including those not seen at all.
+pub async fn get_protocol_activity(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<Vec<ProtocolActivity>> {
+    sqlx::query_as::<_, ProtocolActivity>(&format!(
+        "{PAIRED},
+         seen AS (
+             SELECT protocol_id, COUNT(DISTINCT correlation_id) AS crossings,
+                    MAX(block_time) AS last_seen
+             FROM cross_chain_events WHERE block_time >= $1 GROUP BY protocol_id),
+         timed AS (
+             SELECT protocol, PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY seconds) AS median
+             FROM pairs GROUP BY protocol)
+         SELECT p.id AS protocol, COALESCE(s.crossings, 0) AS crossings,
+                s.last_seen, t.median AS median_seconds
+         FROM protocol_adapters p
+         LEFT JOIN seen s ON s.protocol_id = p.id
+         LEFT JOIN timed t ON t.protocol = p.id
+         WHERE p.enabled
+         ORDER BY crossings DESC, p.id"
+    ))
+    .bind(since)
+    .fetch_all(pool)
+    .await
+    .map_err(SeraphError::Database)
+}
+
+/// Transfers seen since `since`, counting each once however many logs it made.
+pub async fn count_crossings(pool: &PgPool, since: DateTime<Utc>) -> Result<i64> {
+    sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT correlation_id) FROM cross_chain_events WHERE block_time >= $1",
+    )
+    .bind(since)
+    .fetch_one(pool)
+    .await
+    .map_err(SeraphError::Database)
+}
+
+/// How one protocol has performed between two chains.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct RouteActivity {
+    pub sent_last_hour: i64,
+    pub arrived: i64,
+    /// Deposits that were never delivered. Only Across failures can be seen.
+    pub failed: i64,
+    pub median_seconds: Option<f64>,
+}
+
+pub async fn get_route_activity(
+    pool: &PgPool,
+    protocol: &str,
+    from: &str,
+    to: &str,
+    since: DateTime<Utc>,
+) -> Result<RouteActivity> {
+    sqlx::query_as::<_, RouteActivity>(&format!(
+        "{PAIRED}
+         SELECT (SELECT COUNT(DISTINCT correlation_id) FROM cross_chain_events
+                 WHERE protocol_id = $2 AND source_chain = $3 AND dest_chain = $4
+                   AND direction = 'source'
+                   AND block_time >= NOW() - INTERVAL '1 hour') AS sent_last_hour,
+                COUNT(*) AS arrived,
+                (SELECT COUNT(*) FROM cross_chain_events
+                 WHERE protocol_id = $2 AND source_chain = $3 AND dest_chain = $4
+                   AND direction = 'source' AND status = 'failed'
+                   AND block_time >= $1) AS failed,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY seconds) AS median_seconds
+         FROM pairs WHERE protocol = $2 AND from_chain = $3 AND to_chain = $4"
+    ))
+    .bind(since)
+    .bind(protocol)
+    .bind(from)
+    .bind(to)
+    .fetch_one(pool)
     .await
     .map_err(SeraphError::Database)
 }
@@ -229,6 +528,14 @@ pub async fn get_chain_cursor(pool: &PgPool, chain_id: &str) -> Result<Option<u6
     Ok(row.map(|(block,)| block as u64))
 }
 
+/// Last block swept for every chain.
+pub async fn get_chain_tips(pool: &PgPool) -> Result<Vec<(String, i64)>> {
+    sqlx::query_as("SELECT chain_id, last_block FROM chain_cursors")
+        .fetch_all(pool)
+        .await
+        .map_err(SeraphError::Database)
+}
+
 /// Record the last block fully swept.  Never moves a cursor backwards: a runner
 /// restarting mid-sweep would otherwise rewind progress another runner already
 /// made, causing the same range to be re-scanned indefinitely.
@@ -303,5 +610,3 @@ pub struct ProtocolStats {
     pub inflight: i64,
     pub failed: i64,
 }
-
-use serde::{Deserialize, Serialize};

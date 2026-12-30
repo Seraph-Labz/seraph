@@ -52,6 +52,10 @@ reqwest = { version = "0.12", default-features = false, features = [
 # needed to talk to EVM chains via Alchemy.
 alloy = { version = "2", features = ["full"] }
 
+# alloy-primitives alone, for the API: it only needs to checksum an address, not
+# to talk to a chain. Same crate and version alloy itself re-exports.
+alloy-primitives = { version = "1" }
+
 # ── Async traits ─────────────────────────────────────────────────────────────
 # Rust's trait system doesn't natively support async fn in traits yet (stable
 # as of 1.75 for simple cases, but object-safe async traits still need this).

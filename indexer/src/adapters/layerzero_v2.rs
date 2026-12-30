@@ -142,7 +142,7 @@ impl LayerZeroV2 {
 // ── 2.2.2  Endpoint ID → ChainId lookup ──────────────────────────────────────
 //
 // LayerZero assigns its own monotonic IDs ("eids") to chains — completely
-// separate from EVM chainIds. This table covers our 7 indexed chains.
+// separate from EVM chainIds. This table covers the chains we index.
 // Returns None for any eid we don't yet support; the stitcher can handle
 // an unknown dest_chain gracefully.
 fn eid_to_chain(eid: u32) -> Option<ChainId> {
@@ -154,6 +154,8 @@ fn eid_to_chain(eid: u32) -> Option<ChainId> {
         30109 => Some(chain::polygon()),
         30102 => Some(chain::bsc()),
         30106 => Some(chain::avalanche()),
+        30367 => Some(chain::hyperevm()),
+        30416 => Some(chain::robinhood()),
         _ => None,
     }
 }

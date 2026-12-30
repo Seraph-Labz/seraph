@@ -14,7 +14,8 @@ use crate::runner::ChainRunner;
 /// Per-chain settings resolved at startup.
 pub struct ChainConfig {
     pub chain_id: ChainId,
-    pub wss_url: String,
+    /// `wss://` subscribes to live logs; `https://` only sweeps.
+    pub url: String,
     /// Bridge contracts to watch on this chain. Resolved once at startup and
     /// reused across reconnects; must be non-empty.
     pub watched_addresses: Vec<Address>,
@@ -43,7 +44,7 @@ pub async fn supervise(chain: ChainConfig, pool: PgPool) {
     loop {
         let started = Instant::now();
 
-        match provider::connect(&chain.wss_url).await {
+        match provider::connect(&chain.url).await {
             Ok(p) => {
                 let runner = ChainRunner {
                     chain_id: chain.chain_id.clone(),
@@ -53,6 +54,7 @@ pub async fn supervise(chain: ChainConfig, pool: PgPool) {
                     start_block: chain.start_block,
                     reconcile_interval: chain.reconcile_interval,
                     chunk_size: chain.chunk_size,
+                    subscribes: chain.url.starts_with("ws"),
                     pool: pool.clone(),
                 };
 
