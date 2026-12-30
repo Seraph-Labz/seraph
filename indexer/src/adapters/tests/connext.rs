@@ -78,6 +78,7 @@ fn make_log(
         block_number: Some(22_000_000),
         tx_hash: Some("0xdeadbeef".to_string()),
         log_index: Some(0),
+        block_time: None,
         chain_id: chain::ethereum(),
     }
 }

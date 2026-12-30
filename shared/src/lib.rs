@@ -8,5 +8,6 @@ pub use adapter::ProtocolAdapter;
 pub use config::Config;
 pub use error::{Result, SeraphError};
 pub use types::{
-    ChainId, ChainRuntime, CrossChainEvent, RawLog, StitchedTransaction, TxStatus, chain,
+    ChainId, ChainRuntime, CrossChainEvent, EventDirection, RawLog, StitchedTransaction, TxStatus,
+    chain,
 };

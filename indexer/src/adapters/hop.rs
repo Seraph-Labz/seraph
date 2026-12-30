@@ -1,10 +1,12 @@
-use alloy::primitives::{B256, U256};
+use alloy::primitives::B256;
 use alloy::sol;
 use alloy::sol_types::SolEvent;
 use chrono::Utc;
 use uuid::Uuid;
 
-use seraph_shared::{ChainId, CrossChainEvent, RawLog, TxStatus, types::chain};
+use seraph_shared::{CrossChainEvent, EventDirection, RawLog, TxStatus};
+
+use super::evm::chain_from_evm_id;
 
 // ── Event signature ───────────────────────────────────────────────────────────
 //
@@ -59,7 +61,7 @@ impl Hop {
         let decoded = TransferSent::decode_raw_log(topics, &log.data).ok()?;
 
         let correlation_id = decoded.transferId.to_string();
-        let dest_chain = evm_chain_id_to_chain(decoded.chainId);
+        let dest_chain = chain_from_evm_id(decoded.chainId);
 
         let now = Utc::now();
 
@@ -67,6 +69,10 @@ impl Hop {
             id: Uuid::new_v4(),
             source_tx_hash: log.tx_hash.clone().unwrap_or_default(),
             source_chain: log.chain_id.clone(),
+            log_index: log.log_index,
+            block_number: log.block_number,
+            block_time: log.block_time,
+            direction: EventDirection::Source,
             dest_chain,
             sender_address: String::new(), // not emitted — see module comment
             receiver_address: Some(decoded.recipient.to_string()),
@@ -88,20 +94,6 @@ impl Hop {
     #[allow(dead_code)]
     pub fn correlation_id(&self, event: &CrossChainEvent) -> String {
         event.correlation_id.clone()
-    }
-}
-
-// Raw EVM chain ID → internal ChainId (same table as across.rs).
-fn evm_chain_id_to_chain(chain_id: U256) -> Option<ChainId> {
-    match chain_id.to::<u64>() {
-        1 => Some(chain::ethereum()),
-        42161 => Some(chain::arbitrum()),
-        10 => Some(chain::optimism()),
-        8453 => Some(chain::base()),
-        137 => Some(chain::polygon()),
-        56 => Some(chain::bsc()),
-        43114 => Some(chain::avalanche()),
-        _ => None,
     }
 }
 

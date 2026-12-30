@@ -1,41 +1,46 @@
-use alloy::primitives::{B256, U256};
+use alloy::primitives::B256;
 use alloy::sol;
 use alloy::sol_types::SolEvent;
 use chrono::Utc;
 use uuid::Uuid;
 
-use seraph_shared::{ChainId, CrossChainEvent, RawLog, TxStatus, types::chain};
+use seraph_shared::{CrossChainEvent, EventDirection, RawLog, TxStatus};
+
+use super::evm::{account_from_bytes32, chain_from_evm_id};
 
 // ── Event signature ───────────────────────────────────────────────────────────
 //
-// Across V3 SpokePool emits V3FundsDeposited on the source chain for every
-// deposit. Three params are indexed (stored in topics); the rest live in data.
+// The Across SpokePool emits FundsDeposited on the source chain for every
+// deposit. It replaced V3FundsDeposited, which the deployed contracts no longer
+// emit: accounts widened from address to bytes32 to support non-EVM chains, and
+// depositId from uint32 to uint256.
 //
 // Indexed → topics[1..3]:
 //   destinationChainId — EVM chain ID of the target chain
-//   depositId          — monotonic uint32 per SpokePool, reset on each deploy
-//   depositor          — address that called deposit()
+//   depositId          — a small per-SpokePool counter, or a full 256-bit hash
+//                        for deposits made through unsafeDeposit
+//   depositor          — account that owns the deposit
 //
 // Non-indexed → ABI-encoded data field:
 //   inputToken, outputToken, inputAmount, outputAmount,
 //   quoteTimestamp, fillDeadline, exclusivityDeadline,
 //   recipient, exclusiveRelayer, message
 //
-// Source: https://github.com/across-protocol/contracts/blob/master/contracts/interfaces/SpokePoolInterface.sol
+// Source: https://github.com/across-protocol/contracts/blob/master/contracts/interfaces/V3SpokePoolInterface.sol
 sol! {
-    event V3FundsDeposited(
-        address inputToken,
-        address outputToken,
+    event FundsDeposited(
+        bytes32 inputToken,
+        bytes32 outputToken,
         uint256 inputAmount,
         uint256 outputAmount,
         uint256 indexed destinationChainId,
-        uint32 indexed depositId,
+        uint256 indexed depositId,
         uint32 quoteTimestamp,
         uint32 fillDeadline,
         uint32 exclusivityDeadline,
-        address indexed depositor,
-        address recipient,
-        address exclusiveRelayer,
+        bytes32 indexed depositor,
+        bytes32 recipient,
+        bytes32 exclusiveRelayer,
         bytes message
     );
 }
@@ -51,7 +56,7 @@ impl Across {
             .filter_map(|t| t.parse::<B256>().ok())
             .collect();
 
-        if topics.first() != Some(&V3FundsDeposited::SIGNATURE_HASH) {
+        if topics.first() != Some(&FundsDeposited::SIGNATURE_HASH) {
             return None;
         }
 
@@ -61,7 +66,7 @@ impl Across {
         // fields across topics and data. decode_raw_log merges both automatically:
         // topics[1] → destinationChainId, topics[2] → depositId,
         // topics[3] → depositor; everything else comes from the data bytes.
-        let decoded = V3FundsDeposited::decode_raw_log(topics, &log.data).ok()?;
+        let decoded = FundsDeposited::decode_raw_log(topics, &log.data).ok()?;
 
         // ── Step 3: build correlation_id ──────────────────────────────────────
         //
@@ -74,7 +79,7 @@ impl Across {
         //
         // destinationChainId in the event is the raw EVM chain ID (uint256).
         // We convert it to our string-keyed ChainId for storage.
-        let dest_chain = evm_chain_id_to_chain(decoded.destinationChainId);
+        let dest_chain = chain_from_evm_id(decoded.destinationChainId);
 
         let now = Utc::now();
 
@@ -82,24 +87,29 @@ impl Across {
             id: Uuid::new_v4(),
             source_tx_hash: log.tx_hash.clone().unwrap_or_default(),
             source_chain: log.chain_id.clone(),
+            log_index: log.log_index,
+            block_number: log.block_number,
+            block_time: log.block_time,
+            direction: EventDirection::Source,
             dest_chain,
-            sender_address: decoded.depositor.to_string(),
-            receiver_address: Some(decoded.recipient.to_string()),
+            sender_address: account_from_bytes32(decoded.depositor),
+            receiver_address: Some(account_from_bytes32(decoded.recipient)),
             // inputAmount is what the user sends; outputAmount is what the
             // recipient receives (slightly less due to relayer fee).
             // We store inputAmount as the canonical transfer amount.
             amount: Some(decoded.inputAmount.to_string()),
-            token_address: Some(decoded.inputToken.to_string()),
+            token_address: Some(account_from_bytes32(decoded.inputToken)),
             protocol_id: "across".to_string(),
             correlation_id,
             status: TxStatus::Pending,
             metadata: serde_json::json!({
-                "deposit_id":    decoded.depositId,
-                "output_token":  decoded.outputToken.to_string(),
+                // A string because it can exceed what a JSON number holds.
+                "deposit_id":    decoded.depositId.to_string(),
+                "output_token":  account_from_bytes32(decoded.outputToken),
                 "output_amount": decoded.outputAmount.to_string(),
                 "fill_deadline": decoded.fillDeadline,
                 "quote_timestamp": decoded.quoteTimestamp,
-                "exclusive_relayer": decoded.exclusiveRelayer.to_string(),
+                "exclusive_relayer": account_from_bytes32(decoded.exclusiveRelayer),
             }),
             created_at: now,
             updated_at: now,
@@ -109,24 +119,6 @@ impl Across {
     #[allow(dead_code)]
     pub fn correlation_id(&self, event: &CrossChainEvent) -> String {
         event.correlation_id.clone()
-    }
-}
-
-// ── EVM chain ID → internal ChainId ──────────────────────────────────────────
-//
-// `destinationChainId` is a raw EVM chain ID (uint256 in the event but always
-// fits in u32 for the chains we support). We truncate to u64 safely — no real
-// chain ID is anywhere near u64::MAX.
-fn evm_chain_id_to_chain(chain_id: U256) -> Option<ChainId> {
-    match chain_id.to::<u64>() {
-        1 => Some(chain::ethereum()),
-        42161 => Some(chain::arbitrum()),
-        10 => Some(chain::optimism()),
-        8453 => Some(chain::base()),
-        137 => Some(chain::polygon()),
-        56 => Some(chain::bsc()),
-        43114 => Some(chain::avalanche()),
-        _ => None,
     }
 }
 

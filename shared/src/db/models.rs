@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::{
     error::SeraphError,
-    types::{ChainId, CrossChainEvent, StitchedTransaction, TxStatus},
+    types::{ChainId, CrossChainEvent, EventDirection, StitchedTransaction, TxStatus},
 };
 
 /// DB row for `cross_chain_events`.  Use [`CrossChainEvent`] in application code.
@@ -14,6 +14,11 @@ pub struct CrossChainEventRow {
     pub id: Uuid,
     pub source_tx_hash: String,
     pub source_chain: String,
+    /// -1 on rows written before migration 0005.
+    pub log_index: Option<i64>,
+    pub block_number: Option<i64>,
+    pub block_time: Option<DateTime<Utc>>,
+    pub direction: String,
     pub dest_chain: Option<String>,
     pub sender_address: String,
     pub receiver_address: Option<String>,
@@ -35,6 +40,12 @@ impl TryFrom<CrossChainEventRow> for CrossChainEvent {
             id: row.id,
             source_tx_hash: row.source_tx_hash,
             source_chain: ChainId::new(row.source_chain),
+            // The legacy -1 marker is not a u64, so it reads back as None.
+            log_index: row.log_index.and_then(|i| u64::try_from(i).ok()),
+            block_number: row.block_number.and_then(|b| u64::try_from(b).ok()),
+            block_time: row.block_time,
+            direction: EventDirection::try_from(row.direction.as_str())
+                .map_err(SeraphError::Parse)?,
             dest_chain: row.dest_chain.map(ChainId::new),
             sender_address: row.sender_address,
             receiver_address: row.receiver_address,
@@ -56,6 +67,10 @@ impl From<&CrossChainEvent> for CrossChainEventRow {
             id: e.id,
             source_tx_hash: e.source_tx_hash.clone(),
             source_chain: e.source_chain.0.clone(),
+            log_index: e.log_index.and_then(|i| i64::try_from(i).ok()),
+            block_number: e.block_number.and_then(|b| i64::try_from(b).ok()),
+            block_time: e.block_time,
+            direction: e.direction.to_string(),
             dest_chain: e.dest_chain.as_ref().map(|c| c.0.clone()),
             sender_address: e.sender_address.clone(),
             receiver_address: e.receiver_address.clone(),

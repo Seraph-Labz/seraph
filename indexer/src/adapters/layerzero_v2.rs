@@ -4,7 +4,7 @@ use alloy::sol_types::SolEvent;
 use chrono::Utc;
 use uuid::Uuid;
 
-use seraph_shared::{ChainId, CrossChainEvent, RawLog, TxStatus, types::chain};
+use seraph_shared::{ChainId, CrossChainEvent, EventDirection, RawLog, TxStatus, types::chain};
 
 // ── 2.2.1  Event signature ────────────────────────────────────────────────────
 //
@@ -107,6 +107,10 @@ impl LayerZeroV2 {
             id: Uuid::new_v4(),
             source_tx_hash: log.tx_hash.clone().unwrap_or_default(),
             source_chain: log.chain_id.clone(),
+            log_index: log.log_index,
+            block_number: log.block_number,
+            block_time: log.block_time,
+            direction: EventDirection::Source,
             dest_chain,
             sender_address: sender_addr,
             receiver_address: Some(receiver_addr),
