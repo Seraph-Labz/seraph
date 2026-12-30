@@ -4,7 +4,7 @@ use alloy::sol_types::SolEvent;
 use chrono::Utc;
 use uuid::Uuid;
 
-use seraph_shared::{CrossChainEvent, RawLog, TxStatus};
+use seraph_shared::{CrossChainEvent, EventDirection, RawLog, TxStatus};
 
 // ── Event signature ───────────────────────────────────────────────────────────
 //
@@ -72,6 +72,10 @@ impl Wormhole {
             id: Uuid::new_v4(),
             source_tx_hash: log.tx_hash.clone().unwrap_or_default(),
             source_chain: log.chain_id.clone(),
+            log_index: log.log_index,
+            block_number: log.block_number,
+            block_time: log.block_time,
+            direction: EventDirection::Source,
             dest_chain: None,
             sender_address: decoded.sender.to_string(),
             receiver_address: None,

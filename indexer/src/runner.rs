@@ -4,6 +4,7 @@ use alloy::primitives::Address;
 use alloy::providers::Provider;
 use alloy::rpc::types::{BlockNumberOrTag, Filter};
 use anyhow::{Result, anyhow};
+use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use sqlx::PgPool;
 use tokio::time::MissedTickBehavior;
@@ -218,15 +219,31 @@ impl<P: Provider + Clone> ChainRunner<P> {
         f
     }
 
+    /// Look up a block's timestamp, for nodes that omit `blockTimestamp` on logs.
+    async fn fetch_block_time(&self, block_number: Option<u64>) -> Result<DateTime<Utc>> {
+        let number = block_number.ok_or_else(|| anyhow!("log has no block number"))?;
+        let block = self
+            .provider
+            .get_block_by_number(number.into())
+            .await?
+            .ok_or_else(|| anyhow!("block {number} not found on {}", self.chain_id))?;
+
+        log::block_time(block.header.timestamp)
+            .ok_or_else(|| anyhow!("block {number} has an invalid timestamp"))
+    }
+
     /// Offer a log to each adapter in turn and persist whatever claims it.
     ///
-    /// Returns `Err` only on a write failure — a log that no adapter recognises
+    /// Returns `Err` only if the block time lookup or the write fails — a log that no adapter recognises
     /// is the overwhelmingly common case and is not an error.
     async fn process(&self, log: &alloy::rpc::types::Log) -> Result<()> {
         let raw = log::to_raw(log, self.chain_id.clone());
 
         for adapter in &self.adapters {
-            if let Some(event) = adapter.parse_event(&raw) {
+            if let Some(mut event) = adapter.parse_event(&raw) {
+                if event.block_time.is_none() {
+                    event.block_time = Some(self.fetch_block_time(event.block_number).await?);
+                }
                 let row = CrossChainEventRow::from(&event);
                 db::insert_event(&self.pool, &row)
                     .await

@@ -27,15 +27,17 @@ pub async fn run_migrations(pool: &PgPool) -> Result<()> {
 
 // ── cross_chain_events ────────────────────────────────────────────────────────
 
-/// Insert a new event.  Silently skips duplicates (same source_tx_hash + source_chain).
+/// Insert a new event.  Silently skips a log that is already stored, so the live
+/// subscription and the reconcile sweep can safely overlap.
 pub async fn insert_event(pool: &PgPool, row: &CrossChainEventRow) -> Result<()> {
     sqlx::query(
         "INSERT INTO cross_chain_events (
             id, source_tx_hash, source_chain, dest_chain, sender_address,
             receiver_address, amount, token_address, protocol_id,
-            correlation_id, status, metadata, created_at, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-        ON CONFLICT (source_tx_hash, source_chain) DO NOTHING",
+            correlation_id, status, metadata, created_at, updated_at,
+            log_index, block_number, block_time, direction
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+        ON CONFLICT (source_chain, source_tx_hash, log_index) DO NOTHING",
     )
     .bind(row.id)
     .bind(&row.source_tx_hash)
@@ -51,21 +53,28 @@ pub async fn insert_event(pool: &PgPool, row: &CrossChainEventRow) -> Result<()>
     .bind(&row.metadata)
     .bind(row.created_at)
     .bind(row.updated_at)
+    .bind(row.log_index)
+    .bind(row.block_number)
+    .bind(row.block_time)
+    .bind(&row.direction)
     .execute(pool)
     .await
     .map(|_| ())
     .map_err(SeraphError::Database)
 }
 
-pub async fn get_event_by_tx_hash(
+/// All events emitted by a transaction, in log order.
+pub async fn get_events_by_tx_hash(
     pool: &PgPool,
     tx_hash: &str,
-) -> Result<Option<CrossChainEventRow>> {
+) -> Result<Vec<CrossChainEventRow>> {
     sqlx::query_as::<_, CrossChainEventRow>(
-        "SELECT * FROM cross_chain_events WHERE source_tx_hash = $1 LIMIT 1",
+        "SELECT * FROM cross_chain_events
+         WHERE source_tx_hash = $1
+         ORDER BY log_index ASC",
     )
     .bind(tx_hash)
-    .fetch_optional(pool)
+    .fetch_all(pool)
     .await
     .map_err(SeraphError::Database)
 }
@@ -77,7 +86,7 @@ pub async fn get_events_by_correlation_id(
     sqlx::query_as::<_, CrossChainEventRow>(
         "SELECT * FROM cross_chain_events
          WHERE correlation_id = $1
-         ORDER BY created_at ASC",
+         ORDER BY block_time ASC",
     )
     .bind(correlation_id)
     .fetch_all(pool)
@@ -94,7 +103,7 @@ pub async fn get_events_by_sender(
     sqlx::query_as::<_, CrossChainEventRow>(
         "SELECT * FROM cross_chain_events
          WHERE sender_address = $1
-         ORDER BY created_at DESC
+         ORDER BY block_time DESC
          LIMIT $2 OFFSET $3",
     )
     .bind(address)
@@ -112,7 +121,7 @@ pub async fn get_unstitched_events(pool: &PgPool) -> Result<Vec<CrossChainEventR
          LEFT JOIN stitched_transactions s ON s.correlation_id = e.correlation_id
          WHERE s.id IS NULL
            AND e.status != 'failed'
-         ORDER BY e.created_at ASC",
+         ORDER BY e.block_time ASC",
     )
     .fetch_all(pool)
     .await

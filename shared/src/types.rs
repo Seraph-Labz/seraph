@@ -99,6 +99,34 @@ impl TryFrom<&str> for TxStatus {
     }
 }
 
+/// Which side of a cross-chain journey an event was emitted on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EventDirection {
+    Source,
+    Dest,
+}
+
+impl std::fmt::Display for EventDirection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Source => f.write_str("source"),
+            Self::Dest => f.write_str("dest"),
+        }
+    }
+}
+
+impl TryFrom<&str> for EventDirection {
+    type Error = String;
+    fn try_from(s: &str) -> std::result::Result<Self, String> {
+        match s {
+            "source" => Ok(Self::Source),
+            "dest" => Ok(Self::Dest),
+            other => Err(format!("unknown EventDirection: {other}")),
+        }
+    }
+}
+
 /// Parsed cross-chain event ready for DB insertion or stitching.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrossChainEvent {
@@ -106,6 +134,14 @@ pub struct CrossChainEvent {
     /// Transaction hash on the source chain.
     pub source_tx_hash: String,
     pub source_chain: ChainId,
+    /// Position of the log in its block. With the tx hash and chain, this
+    /// identifies the event: one transaction can emit several.
+    pub log_index: Option<u64>,
+    pub block_number: Option<u64>,
+    /// When the event happened on chain, as opposed to `created_at`, which is
+    /// when we indexed it. The runner fills this in if the log lacks it.
+    pub block_time: Option<DateTime<Utc>>,
+    pub direction: EventDirection,
     /// Destination chain — may be unknown at parse time for some protocols.
     pub dest_chain: Option<ChainId>,
     pub sender_address: String,
@@ -161,6 +197,8 @@ pub struct RawLog {
     /// Hex-encoded transaction hash.
     pub tx_hash: Option<String>,
     pub log_index: Option<u64>,
+    /// Block timestamp, when the node includes it on the log.
+    pub block_time: Option<DateTime<Utc>>,
     pub chain_id: ChainId,
 }
 

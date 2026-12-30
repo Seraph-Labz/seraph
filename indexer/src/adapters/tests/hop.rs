@@ -38,6 +38,7 @@ fn make_log(transfer_id: [u8; 32], chain_id_evm: u64, recipient: [u8; 20], amoun
         block_number: Some(22_000_000),
         tx_hash: Some("0xdeadbeef".to_string()),
         log_index: Some(0),
+        block_time: None,
         chain_id: chain::arbitrum(),
     }
 }
@@ -87,4 +88,14 @@ fn transfer_id_is_correlation_id() {
     assert_eq!(event.correlation_id, format!("0x{}", "dd".repeat(32)));
     // dest = arbitrum (chain ID 42161)
     assert_eq!(event.dest_chain, Some(chain::arbitrum()));
+}
+
+/// The destination chain ID is a raw uint256 and must not be able to panic.
+#[test]
+fn oversized_destination_chain_does_not_panic() {
+    let mut log = make_log([0xAB; 32], 42161, [0x11; 20], 1_000);
+    log.topics[2] = format!("0x{}", "ff".repeat(32));
+
+    let event = Hop.parse_event(&log).expect("should still parse");
+    assert!(event.dest_chain.is_none());
 }

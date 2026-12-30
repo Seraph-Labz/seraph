@@ -1,6 +1,8 @@
 use super::*;
 use seraph_shared::types::chain;
 
+use crate::adapters::{all, test_support::mainnet_logs};
+
 fn push_slot(data: &mut Vec<u8>, bytes: &[u8]) {
     let mut s = [0u8; 32];
     s[32 - bytes.len()..].copy_from_slice(bytes);
@@ -35,6 +37,7 @@ fn make_log(guid: [u8; 32], from: [u8; 20], dst_eid: u32, amount_sent: u128) -> 
         block_number: Some(22_000_000),
         tx_hash: Some("0xdeadbeef".to_string()),
         log_index: Some(0),
+        block_time: None,
         chain_id: chain::ethereum(),
     }
 }
@@ -147,4 +150,27 @@ fn non_zero_guid_is_still_used_directly() {
 
     assert_eq!(event.correlation_id, format!("0x{}", "ab".repeat(32)));
     assert_eq!(event.metadata["bus_mode"], false);
+}
+
+/// A real taxi transfer (tx 0x952a15c6…) logs a LayerZero packet and an OFTSent
+/// in one transaction. Both must survive storage, which identifies an event by
+/// chain, tx hash and log index.
+#[test]
+fn taxi_transfer_and_its_packet_are_distinct_events() {
+    let events: Vec<_> = mainnet_logs(include_str!("fixtures/stargate_taxi_tx.json"))
+        .iter()
+        .filter_map(|log| all().iter().find_map(|a| a.parse_event(log)))
+        .collect();
+
+    let [packet, transfer] = events.as_slice() else {
+        panic!("expected 2 events, got {}", events.len());
+    };
+
+    assert_eq!(packet.protocol_id, "layerzero-v2");
+    assert_eq!(transfer.protocol_id, "stargate");
+    assert_eq!(packet.source_tx_hash, transfer.source_tx_hash);
+    assert_ne!(packet.log_index, transfer.log_index);
+
+    // The two share a guid, so protocol_id is what separates them when stitching.
+    assert_eq!(packet.correlation_id, transfer.correlation_id);
 }
