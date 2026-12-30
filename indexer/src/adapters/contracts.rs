@@ -14,9 +14,9 @@ fn parse(addr: &str) -> Address {
 }
 
 pub fn layerzero_v2(chain_id: &str) -> Vec<Address> {
-    // EndpointV2 is deployed at the same address on every EVM chain — a
-    // deliberate design choice by LayerZero for consistent cross-chain addressing.
-    // Source: https://etherscan.io/address/0x1a44076050125825900e736c501f859c50fE728c
+    // EndpointV2 shares one address on the chains LayerZero launched with. Later
+    // ones have their own.
+    // Source: https://metadata.layerzero-api.com/v1/metadata
     let addr = parse("0x1a44076050125825900e736c501f859c50fE728c");
     match chain_id {
         chain::ETHEREUM
@@ -26,14 +26,15 @@ pub fn layerzero_v2(chain_id: &str) -> Vec<Address> {
         | chain::POLYGON
         | chain::BSC
         | chain::AVALANCHE => vec![addr],
+        chain::HYPEREVM => vec![parse("0x3A73033C0b1407574C76BdBAc67f126f6b4a9AA9")],
+        chain::ROBINHOOD => vec![parse("0x6F475642a6e85809B1c36Fa62763669b1b48DD5B")],
         _ => vec![],
     }
 }
 
 pub fn across(chain_id: &str) -> Vec<Address> {
     // Across V3 SpokePool — one contract per chain.
-    // Across is L2-focused; Avalanche is not deployed.
-    // Source: https://docs.across.to/reference/contract-addresses
+    // Source: https://github.com/across-protocol/contracts/blob/master/broadcast/deployed-addresses.json
     let addr = match chain_id {
         chain::ETHEREUM => "0x5c7BCd6E7De5423a257D81B442095A1a6ced35C5",
         chain::ARBITRUM => "0xe35e9842fceaCA96570B734083f4a58e8F7C5f2A",
@@ -41,6 +42,9 @@ pub fn across(chain_id: &str) -> Vec<Address> {
         chain::BASE => "0x09aea4b2242abC8bb4BB78D537A67a245A7bEC64",
         chain::POLYGON => "0x9295ee1d8C5b022Be115A2AD3c30C72E34e7F096",
         chain::BSC => "0x4e8E101924eDE233C13e2D8622DC8aED2872d505",
+        chain::AVALANCHE => "0xFE9D541c92E4e90437C7152A00244886dE37a658",
+        chain::HYPEREVM => "0x35E63eA3eb0fb7A3bc543C71FB66412e1F6B0E04",
+        chain::ROBINHOOD => "0xD29C85F15DF544bA632C9E25829fd29d767d7978",
         _ => return vec![],
     };
     vec![parse(addr)]
@@ -90,10 +94,12 @@ pub fn stargate(chain_id: &str) -> Vec<Address> {
 
 pub fn cctp(chain_id: &str) -> Vec<Address> {
     // CCTP V2 TokenMessengerV2 — emits DepositForBurn on the source chain.
+    // MessageTransmitterV2 — emits MessageReceived on the destination chain.
     // V2 uses the same address on every supported chain (same as LZ V2's pattern).
     // BSC is supported but USYC-only (not USDC) — still a valid CCTP event.
     // Source: https://developers.circle.com/cctp/evm-smart-contracts
-    let addr = parse("0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d");
+    let messenger = parse("0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d");
+    let transmitter = parse("0x81D40F21F12A8F0E3252Bccb954D722d4c464B64");
     match chain_id {
         chain::ETHEREUM
         | chain::ARBITRUM
@@ -101,7 +107,9 @@ pub fn cctp(chain_id: &str) -> Vec<Address> {
         | chain::BASE
         | chain::POLYGON
         | chain::AVALANCHE
-        | chain::BSC => vec![addr],
+        | chain::BSC
+        | chain::HYPEREVM
+        | chain::ROBINHOOD => vec![messenger, transmitter],
         _ => vec![],
     }
 }

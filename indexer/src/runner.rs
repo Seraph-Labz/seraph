@@ -14,10 +14,13 @@ use seraph_shared::{ChainId, db, db::CrossChainEventRow};
 
 use crate::adapters::AdapterDispatch;
 use crate::log;
+use crate::settle;
 
 /// Consecutive failed sweeps tolerated before the runner gives up and lets the
 /// supervisor rebuild the connection from scratch.
 const MAX_RECONCILE_FAILURES: u32 = 5;
+
+const SETTLE_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct ChainRunner<P> {
     pub chain_id: ChainId,
@@ -34,6 +37,8 @@ pub struct ChainRunner<P> {
     /// Blocks requested per eth_getLogs call. Must be non-zero and within the
     /// RPC provider's limit, or every sweep fails.
     pub chunk_size: u64,
+    /// False over HTTP, which cannot push. The sweep alone then finds every event.
+    pub subscribes: bool,
     pub pool: PgPool,
 }
 
@@ -66,7 +71,11 @@ impl<P: Provider + Clone> ChainRunner<P> {
         //   a debug log. Live logs are therefore best-effort by construction.
         //
         // Inserts are idempotent, so the overlap between the two costs nothing.
-        tokio::try_join!(self.subscribe(), self.reconcile(from))?;
+        if self.subscribes {
+            tokio::try_join!(self.subscribe(), self.reconcile(from), self.settle())?;
+        } else {
+            tokio::try_join!(self.reconcile(from), self.settle())?;
+        }
         Ok(())
     }
 
@@ -92,6 +101,23 @@ impl<P: Provider + Clone> ChainRunner<P> {
             "no cursor and no EVM_START_BLOCK — starting at the tip, no history will be indexed"
         );
         Ok(tip)
+    }
+
+    // ── undelivered transfers ─────────────────────────────────────────────────
+
+    /// Ask this chain, once a minute, about transfers that should have arrived.
+    ///
+    /// A failed delivery emits nothing, so there is no event to wait for.
+    async fn settle(&self) -> Result<()> {
+        let mut ticker = tokio::time::interval(SETTLE_INTERVAL);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            // The next tick asks again, so a failure here costs only time.
+            if let Err(e) = settle::settle(&self.provider, &self.chain_id, &self.pool).await {
+                warn!(chain = %self.chain_id, error = %e, "could not check undelivered transfers");
+            }
+        }
     }
 
     // ── reconcile sweep ───────────────────────────────────────────────────────
@@ -236,7 +262,7 @@ impl<P: Provider + Clone> ChainRunner<P> {
     ///
     /// Returns `Err` only if the block time lookup or the write fails — a log that no adapter recognises
     /// is the overwhelmingly common case and is not an error.
-    async fn process(&self, log: &alloy::rpc::types::Log) -> Result<()> {
+    pub async fn process(&self, log: &alloy::rpc::types::Log) -> Result<()> {
         let raw = log::to_raw(log, self.chain_id.clone());
 
         for adapter in &self.adapters {

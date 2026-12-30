@@ -1,7 +1,7 @@
 use super::*;
 use seraph_shared::types::chain;
 
-use crate::adapters::test_support::mainnet_log;
+use crate::adapters::test_support::{mainnet_log, mainnet_logs};
 
 /// Ethereum → Arbitrum, tx 0x58c8fbc0….
 fn evm_burn() -> RawLog {
@@ -71,19 +71,96 @@ fn unknown_dest_domain_gives_none_dest_chain() {
     assert!(event.dest_chain.is_none());
 }
 
-/// V2 burns carry no nonce, so the key must come from the log itself and still
-/// tell apart two burns in one transaction and equal logs on two chains.
+/// Arbitrum → Polygon with a fee: tx 0x16aea0de…, and its mint 0xe64e5ef0….
+fn burn_and_mint() -> [RawLog; 2] {
+    let mut logs = mainnet_logs(include_str!("fixtures/cctp_burn_and_mint.json"));
+    logs[0].chain_id = chain::arbitrum();
+    logs[1].chain_id = chain::polygon();
+    logs.try_into().unwrap()
+}
+
 #[test]
-fn correlation_id_is_unique_per_log() {
+fn a_real_mint_joins_its_burn() {
+    let [burn, mint] = burn_and_mint();
+    let sent = Cctp.parse_event(&burn).expect("should parse");
+    let arrived = Cctp.parse_event(&mint).expect("should parse");
+
+    assert_eq!(sent.correlation_id, arrived.correlation_id);
+    assert!(sent.correlation_id.starts_with("cctp:0x"));
+    assert_eq!(sent.direction, EventDirection::Source);
+    assert_eq!(arrived.direction, EventDirection::Dest);
+    assert_eq!(arrived.status, TxStatus::Completed);
+    assert_eq!(arrived.dest_chain, Some(chain::polygon()));
+    assert_eq!(arrived.sender_address, sent.sender_address);
+    assert_eq!(arrived.receiver_address, sent.receiver_address);
+    assert_eq!(
+        arrived.metadata["input_amount"],
+        0x1_205e_0580_u64.to_string()
+    );
+    assert_eq!(arrived.metadata["fee_executed"], 0xa_55c8.to_string());
+    assert_eq!(
+        arrived.amount.unwrap(),
+        (0x1_205e_0580_u64 - 0xa_55c8).to_string()
+    );
+    assert_eq!(
+        arrived.token_address.unwrap(),
+        "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"
+    );
+}
+
+/// Anyone can send a message through the same contract with a body that looks
+/// like a burn.
+#[test]
+fn a_message_from_another_sender_is_not_a_mint() {
+    let [_, mut mint] = burn_and_mint();
+    // The last byte of `sender`, the second word.
+    mint.data[63] ^= 1;
+    assert!(Cctp.parse_event(&mint).is_none());
+}
+
+/// Every length from empty to one byte short of a whole burn message.
+#[test]
+fn a_short_message_body_is_ignored() {
+    let [_, mint] = burn_and_mint();
+    // `messageBody`'s length is the fourth word.
+    for len in 0..228u32 {
+        let mut short = mint.clone();
+        short.data[124..128].copy_from_slice(&len.to_be_bytes());
+        assert!(Cctp.parse_event(&short).is_none(), "{len} bytes");
+    }
+}
+
+#[test]
+fn every_indexed_chain_has_a_domain() {
+    for (chain, domain) in [
+        (chain::ethereum(), 0),
+        (chain::avalanche(), 1),
+        (chain::optimism(), 2),
+        (chain::arbitrum(), 3),
+        (chain::base(), 6),
+        (chain::polygon(), 7),
+        (chain::bsc(), 17),
+        (chain::hyperevm(), 19),
+        (chain::robinhood(), 35),
+    ] {
+        assert_eq!(cctp_chain_to_domain(&chain), Some(domain));
+    }
+}
+
+/// The key covers the terms both sides log, so two different burns must differ
+/// and the same terms from another chain must too.
+#[test]
+fn correlation_id_covers_the_terms_of_the_burn() {
     let id = |log: &RawLog| Cctp.parse_event(log).unwrap().correlation_id;
 
     let first = evm_burn();
-    let mut same_tx = evm_burn();
-    same_tx.log_index = Some(0x3f);
+    let mut other_amount = evm_burn();
+    other_amount.data[31] ^= 1;
     let mut other_chain = evm_burn();
     other_chain.chain_id = chain::arbitrum();
 
     assert_eq!(id(&first), id(&evm_burn()), "must be deterministic");
-    assert_ne!(id(&first), id(&same_tx));
+    assert_ne!(id(&first), id(&other_amount));
     assert_ne!(id(&first), id(&other_chain));
+    assert_ne!(id(&first), id(&with_domain(evm_burn(), 6)));
 }

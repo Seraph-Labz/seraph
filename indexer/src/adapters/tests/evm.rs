@@ -25,3 +25,13 @@ fn full_width_account_is_not_truncated() {
     let raw = B256::repeat_byte(0xCD);
     assert_eq!(account_from_bytes32(raw), format!("0x{}", "cd".repeat(32)));
 }
+
+#[test]
+fn indexed_chains_convert_both_ways() {
+    for (id, name) in EVM_CHAINS {
+        let chain = chain_from_evm_id(U256::from(id)).unwrap();
+        assert_eq!(chain.0, name);
+        assert_eq!(evm_id_from_chain(&chain), Some(U256::from(id)));
+    }
+    assert_eq!(evm_id_from_chain(&chain::solana()), None);
+}

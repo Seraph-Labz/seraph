@@ -213,6 +213,8 @@ pub mod chain {
     pub const POLYGON: &str = "polygon";
     pub const BSC: &str = "bsc";
     pub const AVALANCHE: &str = "avalanche";
+    pub const HYPEREVM: &str = "hyperevm";
+    pub const ROBINHOOD: &str = "robinhood";
     pub const SOLANA: &str = "solana";
     pub const COSMOS_HUB: &str = "cosmoshub";
     pub const OSMOSIS: &str = "osmosis";
@@ -237,6 +239,12 @@ pub mod chain {
     }
     pub fn avalanche() -> ChainId {
         ChainId::new(AVALANCHE)
+    }
+    pub fn hyperevm() -> ChainId {
+        ChainId::new(HYPEREVM)
+    }
+    pub fn robinhood() -> ChainId {
+        ChainId::new(ROBINHOOD)
     }
     pub fn solana() -> ChainId {
         ChainId::new(SOLANA)

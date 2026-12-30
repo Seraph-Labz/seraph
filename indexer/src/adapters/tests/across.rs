@@ -2,7 +2,7 @@ use super::*;
 use alloy::primitives::U256;
 use seraph_shared::types::chain;
 
-use crate::adapters::test_support::mainnet_log;
+use crate::adapters::test_support::{mainnet_log, mainnet_logs};
 
 // Parameters for a synthetic FundsDeposited log.
 struct DepositParams {
@@ -160,8 +160,7 @@ fn parses_valid_deposit() {
         Some(format!("0x{}", "11".repeat(20)))
     );
 
-    // correlation_id must scope depositId to the source chain
-    assert_eq!(event.correlation_id, "across:ethereum:7");
+    assert_eq!(event.direction, EventDirection::Source);
     assert_eq!(event.status, TxStatus::Pending);
     assert_eq!(event.metadata["deposit_id"], "7");
     assert_eq!(event.metadata["fill_deadline"], 1_700_003_600u64);
@@ -185,6 +184,7 @@ fn unknown_chain_id_gives_none_dest_chain() {
         .parse_event(&make_log(&p))
         .expect("should still parse with unknown chain");
     assert!(event.dest_chain.is_none());
+    assert_eq!(event.metadata["destination_chain_id"], "999999");
 }
 
 // ── Test 4: correlation_id scopes depositId to source chain ──────────────────
@@ -206,8 +206,6 @@ fn correlation_id_includes_source_chain() {
     let event_arb = Across.parse_event(&log_arb).unwrap();
 
     assert_ne!(event_eth.correlation_id, event_arb.correlation_id);
-    assert_eq!(event_eth.correlation_id, "across:ethereum:7");
-    assert_eq!(event_arb.correlation_id, "across:arbitrum:7");
 }
 
 // ── Test 5: large amounts don't overflow ──────────────────────────────────────
@@ -235,10 +233,6 @@ fn parses_a_real_mainnet_deposit() {
     .unwrap();
 
     assert_eq!(event.dest_chain, Some(chain::base()));
-    assert_eq!(
-        event.correlation_id,
-        format!("across:ethereum:{deposit_id}")
-    );
     assert_eq!(event.metadata["deposit_id"], deposit_id.to_string());
     assert_eq!(
         event.sender_address.to_lowercase(),
@@ -268,4 +262,121 @@ fn oversized_destination_chain_does_not_panic() {
 
     let event = Across.parse_event(&log).expect("should still parse");
     assert!(event.dest_chain.is_none());
+}
+
+// ── Fills ─────────────────────────────────────────────────────────────────────
+
+/// A real transfer, Ethereum → Arbitrum: deposit 0x6c55ae1b…, fill 0xe6bfdd0e….
+/// It carries a message, so the message hash has to agree on both sides too.
+fn real_transfer() -> (RawLog, RawLog) {
+    let mut logs = mainnet_logs(include_str!("fixtures/across_deposit_and_fill.json"));
+    let mut fill = logs.pop().unwrap();
+    fill.chain_id = chain::arbitrum();
+    (logs.pop().unwrap(), fill)
+}
+
+/// Overwrite the `slot`th 32-byte word of the data.
+fn set_slot(log: &mut RawLog, slot: usize, word: [u8; 32]) {
+    log.data[slot * 32..][..32].copy_from_slice(&word);
+}
+
+#[test]
+fn a_real_fill_joins_its_deposit() {
+    let (deposit, fill) = real_transfer();
+    let sent = Across.parse_event(&deposit).expect("deposit parses");
+    let arrived = Across.parse_event(&fill).expect("fill parses");
+
+    assert_eq!(sent.correlation_id, arrived.correlation_id);
+    assert_eq!(sent.status, TxStatus::Pending);
+    assert_eq!(sent.dest_chain, Some(chain::arbitrum()));
+
+    assert_eq!(arrived.direction, EventDirection::Dest);
+    assert_eq!(arrived.status, TxStatus::Completed);
+    assert_eq!(arrived.source_chain, chain::arbitrum());
+    assert_eq!(
+        arrived.source_tx_hash,
+        "0xe6bfdd0e609239b050d65597670f09e9e3e9483dfc2caf7c59eeec7f1d32f4d9"
+    );
+    assert_eq!(arrived.sender_address, sent.sender_address);
+    assert_eq!(arrived.receiver_address, sent.receiver_address);
+    // What arrived is what the deposit promised, in the destination token.
+    assert_eq!(
+        arrived.amount.as_deref(),
+        sent.metadata["output_amount"].as_str()
+    );
+    assert_eq!(
+        arrived.token_address.as_deref(),
+        sent.metadata["output_token"].as_str()
+    );
+    assert_eq!(arrived.metadata["origin_chain_id"], "1");
+    assert_eq!(arrived.metadata["fill_type"], "fast");
+    assert_eq!(
+        arrived.metadata["input_amount"].as_str(),
+        sent.amount.as_deref()
+    );
+    assert_eq!(
+        arrived.metadata["input_token"].as_str(),
+        sent.token_address.as_deref()
+    );
+}
+
+/// The contract accepts a fill for relay data nobody deposited. Reusing a real
+/// depositId with any other term changed must not mark that deposit delivered.
+#[test]
+fn a_forged_fill_does_not_join() {
+    let (deposit, fill) = real_transfer();
+    let sent = Across.parse_event(&deposit).unwrap();
+
+    // Every term outside the topics: tokens, amounts, deadlines, exclusive
+    // relayer, depositor, recipient, message hash. Slot 4 is repaymentChainId,
+    // the relayer's own choice, so it is not one of them.
+    for slot in [0, 1, 2, 3, 5, 6, 7, 8, 9, 10] {
+        let mut forged = fill.clone();
+        let mut word = [0u8; 32];
+        word[31] = 0x99;
+        set_slot(&mut forged, slot, word);
+        let arrived = Across.parse_event(&forged).expect("still a valid event");
+        assert_ne!(sent.correlation_id, arrived.correlation_id, "slot {slot}");
+    }
+
+    let mut wrong_chain = fill;
+    wrong_chain.chain_id = chain::base();
+    let arrived = Across.parse_event(&wrong_chain).unwrap();
+    assert_ne!(sent.correlation_id, arrived.correlation_id);
+}
+
+/// A depositor can sign new terms to speed a transfer up. The fill still joins,
+/// and reports what was delivered rather than what was first asked for.
+#[test]
+fn an_updated_fill_joins_and_reports_what_arrived() {
+    let (deposit, mut fill) = real_transfer();
+    let mut recipient = [0u8; 32];
+    recipient[12..].copy_from_slice(&[0xAB; 20]);
+    set_slot(&mut fill, 11, recipient);
+    set_slot(&mut fill, 13, U256::from(42).to_be_bytes());
+    set_slot(&mut fill, 14, U256::from(2).to_be_bytes());
+
+    let sent = Across.parse_event(&deposit).unwrap();
+    let arrived = Across.parse_event(&fill).unwrap();
+
+    assert_eq!(sent.correlation_id, arrived.correlation_id);
+    assert_eq!(arrived.amount.as_deref(), Some("42"));
+    assert_eq!(
+        arrived.receiver_address.unwrap().to_lowercase(),
+        format!("0x{}", "ab".repeat(20))
+    );
+    assert_eq!(arrived.metadata["fill_type"], "slow");
+}
+
+#[test]
+fn an_empty_message_hashes_to_zero() {
+    assert_eq!(message_hash(&[]), B256::ZERO);
+    assert_eq!(message_hash(&[1]), keccak256([1]));
+}
+
+#[test]
+fn a_truncated_fill_is_ignored() {
+    let (_, mut fill) = real_transfer();
+    fill.data.truncate(64);
+    assert!(Across.parse_event(&fill).is_none());
 }

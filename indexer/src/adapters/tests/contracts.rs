@@ -14,6 +14,8 @@ fn every_active_chain_has_watched_contracts() {
         chain::POLYGON,
         chain::BSC,
         chain::AVALANCHE,
+        chain::HYPEREVM,
+        chain::ROBINHOOD,
     ] {
         assert!(
             !all_addresses(chain_id).is_empty(),
@@ -38,6 +40,8 @@ fn a_chain_lists_no_duplicate_addresses() {
         chain::POLYGON,
         chain::BSC,
         chain::AVALANCHE,
+        chain::HYPEREVM,
+        chain::ROBINHOOD,
     ] {
         let addrs = all_addresses(chain_id);
         let mut deduped = addrs.clone();
